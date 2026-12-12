@@ -77,8 +77,8 @@ type Extraction = {
     extractedBytes: number;
     // Directories already made, so each file doesn't cost another mkdir.
     madeDirs: Set<string>;
-    // Files still being written; they never reject. The archive is read on while they finish.
-    writes: Set<Promise<void>>;
+    // Files still being written, by destination; they never reject. The archive is read on while they finish.
+    writes: Map<string, Promise<void>>;
     failure?: unknown;
 };
 
@@ -222,7 +222,7 @@ export class BuildEnvSetupCeConanDirect extends BuildEnvSetupBase {
             version,
             extractedBytes: 0,
             madeDirs: new Set(),
-            writes: new Set(),
+            writes: new Map(),
         };
         const gunzip = zlib.createGunzip();
         // tar-stream doesn't wait for this handler, so track it: nothing may still be writing files once this
@@ -263,7 +263,7 @@ export class BuildEnvSetupCeConanDirect extends BuildEnvSetupBase {
         } finally {
             clearTimeout(idleTimer);
             await entryInFlight;
-            await Promise.all(extraction.writes);
+            await Promise.all(extraction.writes.values());
         }
     }
 
@@ -317,7 +317,7 @@ export class BuildEnvSetupCeConanDirect extends BuildEnvSetupBase {
                 {signal},
             );
             // Every entry has been read, but its last few files may still be being written.
-            await Promise.all(extraction.writes);
+            await Promise.all(extraction.writes.values());
             if (extraction.failure) throw extraction.failure;
         } catch (error) {
             // pipeline reports an abort as a generic AbortError; the signal's reason says which limit it was.
@@ -380,8 +380,10 @@ export class BuildEnvSetupCeConanDirect extends BuildEnvSetupBase {
                 await fs.promises.mkdir(dir, {recursive: true});
                 extraction.madeDirs.add(dir);
             }
+            // A path the archive holds twice is written in archive order, so the later copy wins as it would with tar.
+            await extraction.writes.get(filepath);
             while (extraction.writes.size >= this.maxConcurrentWrites) {
-                await Promise.race(extraction.writes);
+                await Promise.race(extraction.writes.values());
             }
             if (extract.destroying) {
                 // The download failed or was aborted while we waited; write nothing more.
@@ -393,8 +395,8 @@ export class BuildEnvSetupCeConanDirect extends BuildEnvSetupBase {
             // finish writing while extraction carries on.
             const write: Promise<void> = this.writeEntry(stream, header.size ?? 0, filepath)
                 .catch((error: unknown) => this.failExtraction(extraction, header, error))
-                .finally(() => extraction.writes.delete(write));
-            extraction.writes.add(write);
+                .finally(() => extraction.writes.delete(filepath));
+            extraction.writes.set(filepath, write);
             next();
         } catch (error) {
             this.failExtraction(extraction, header, error);

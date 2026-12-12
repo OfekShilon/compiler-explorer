@@ -87,6 +87,7 @@ describe('BuildEnvSetupCeConanDirect.downloadAndExtractPackage', () => {
     let sizedDirTarGz: Buffer;
     let manyFilesTarGz: Buffer;
     let manyDirsTarGz: Buffer;
+    let samePathTwiceTarGz: Buffer;
     const fileContents = crypto.randomBytes(64 * 1024).toString('hex');
     const manyFiles: Record<string, string> = {};
     for (let i = 0; i < 40; i++) manyFiles[`include/file${i}.h`] = `// file ${i}\n`;
@@ -113,6 +114,13 @@ describe('BuildEnvSetupCeConanDirect.downloadAndExtractPackage', () => {
             // Stays within the download path but escapes this library's own subdirectory.
             '../sibling.txt': 'sneaky',
         });
+        samePathTwiceTarGz = zlib.gzipSync(
+            Buffer.concat([
+                rawTarEntry('include/same.h', '0', 22, Buffer.from('// the earlier, longer')),
+                rawTarEntry('include/./same.h', '0', 9, Buffer.from('// latest')),
+                Buffer.alloc(1024),
+            ]),
+        );
         sizedDirTarGz = zlib.gzipSync(
             Buffer.concat([
                 rawTarEntry('ok.txt', '0', 2, Buffer.from('ok')),
@@ -137,6 +145,9 @@ describe('BuildEnvSetupCeConanDirect.downloadAndExtractPackage', () => {
             } else if (req.url === '/manydirs.tgz') {
                 res.writeHead(200, {'Content-Type': 'application/octet-stream'});
                 res.end(manyDirsTarGz);
+            } else if (req.url === '/samepathtwice.tgz') {
+                res.writeHead(200, {'Content-Type': 'application/octet-stream'});
+                res.end(samePathTwiceTarGz);
             } else if (req.url === '/chunked.tgz') {
                 // No Content-Length, so only the streaming byte count can enforce the cap.
                 res.writeHead(200, {'Content-Type': 'application/octet-stream'});
@@ -385,6 +396,23 @@ describe('BuildEnvSetupCeConanDirect.downloadAndExtractPackage', () => {
         await expect(
             setup.downloadAndExtractPackage('manylib', '1.0', downloadPath, `${baseUrl}/manyfiles.tgz`),
         ).rejects.toThrow('disk full');
+    }, 10_000);
+
+    it('keeps the last copy of a file the archive holds twice', async () => {
+        const downloadPath = await temp.mkdir('ce-conan-test');
+        const writeFile = fs.promises.writeFile;
+        let first = true;
+        vi.spyOn(fs.promises, 'writeFile').mockImplementation(async (...args: Parameters<typeof writeFile>) => {
+            if (first) {
+                first = false;
+                await new Promise(resolve => setTimeout(resolve, 100));
+            }
+            await writeFile(...args);
+        });
+        await setup.downloadAndExtractPackage('twicelib', '1.0', downloadPath, `${baseUrl}/samepathtwice.tgz`);
+        await expect(
+            fs.promises.readFile(path.join(downloadPath, 'twicelib', 'include', 'same.h'), 'utf8'),
+        ).resolves.toEqual('// latest');
     }, 10_000);
 
     it('does not mistake slow extraction for a stalled download', async () => {
